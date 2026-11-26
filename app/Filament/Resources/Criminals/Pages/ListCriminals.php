@@ -26,6 +26,7 @@ class ListCriminals extends ListRecords
         ];
     }
 
+
     public function removeTableFilter(
         string $filterName,
         ?string $field = null,
@@ -33,9 +34,33 @@ class ListCriminals extends ListRecords
     ): void {
         parent::removeTableFilter($filterName, $field, $isRemovingAllFilters);
 
-        if ($filterName === 'birth_location' && $field === 'birth_country_id') {
-            parent::removeTableFilter('birth_location', 'birth_city_id', $isRemovingAllFilters);
+        if (
+            $filterName === 'birth_location'
+            && $field === 'birth_country_id'
+        ) {
+            parent::removeTableFilter(
+                'birth_location',
+                'birth_city_id',
+                $isRemovingAllFilters,
+            );
         }
+
+        if (
+            $filterName === 'presence_location'
+            && $field === 'presence_country_id'
+        ) {
+            parent::removeTableFilter(
+                'presence_location',
+                'presence_city_id',
+                $isRemovingAllFilters,
+            );
+        }
+    }
+
+    public function updatedActiveTab(): void
+    {
+        $this->tableFilters = [];
+        $this->resetPage();
     }
 
     public function getTabs(): array

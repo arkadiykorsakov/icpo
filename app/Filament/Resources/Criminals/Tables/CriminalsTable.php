@@ -3,11 +3,19 @@
 namespace App\Filament\Resources\Criminals\Tables;
 
 use App\Enums\Gender;
+use App\Enums\LanguageLevel;
+use App\Models\Citizenship;
 use App\Models\City;
 use App\Models\Country;
 use App\Models\Criminal;
+use App\Models\CriminalOffense;
+use App\Models\CriminalSighting;
 use App\Models\EyeColor;
 use App\Models\HairColor;
+use App\Models\Language;
+use App\Models\OffenseCategory;
+use App\Models\SpokenLanguage;
+use Filament\Actions\Action;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\EditAction;
 use Filament\Actions\ForceDeleteAction;
@@ -33,27 +41,51 @@ use Illuminate\Support\Carbon;
 
 class CriminalsTable
 {
-    public static function configure(Table $table): Table
+    /**
+     * Базовый запрос для текущей вкладки.
+     *
+     * deleted  — удалённые записи;
+     * archived — архивные записи;
+     * остальные — активные, не архивные записи.
+     */
+    protected static function criminalsQueryForTab($livewire = null): Builder
     {
-        $bounds = Criminal::withTrashed()
+        $query = Criminal::query();
+
+        $activeTab = $livewire?->activeTab;
+
+        if ($activeTab === 'deleted') {
+            return Criminal::onlyTrashed();
+        }
+
+        if ($activeTab === 'archived') {
+            return $query->where('is_archived', true);
+        }
+
+        return $query->where('is_archived', false);
+    }
+
+    /**
+     * Получить границы числовых и датовых фильтров
+     * для текущей вкладки.
+     */
+    protected static function getBounds($livewire = null): object
+    {
+        return static::criminalsQueryForTab($livewire)
             ->toBase()
             ->selectRaw('
-                MIN(height_cm)   AS min_height,
-                MAX(height_cm)   AS max_height,
-                MIN(weight_kg)   AS min_weight,
-                MAX(weight_kg)   AS max_weight,
-                MIN(birth_date)  AS min_birth_date,
-                MAX(birth_date)  AS max_birth_date
+                MIN(height_cm) AS min_height,
+                MAX(height_cm) AS max_height,
+                MIN(weight_kg) AS min_weight,
+                MAX(weight_kg) AS max_weight,
+                MIN(birth_date) AS min_birth_date,
+                MAX(birth_date) AS max_birth_date
             ')
             ->first();
+    }
 
-        $minHeight    = $bounds->min_height;
-        $maxHeight    = $bounds->max_height;
-        $minWeight    = $bounds->min_weight;
-        $maxWeight    = $bounds->max_weight;
-        $minBirthDate = $bounds->min_birth_date;
-        $maxBirthDate = $bounds->max_birth_date;
-
+    public static function configure(Table $table): Table
+    {
         return $table
             ->modifyQueryUsing(fn (Builder $query) => $query->with([
                 'hairColor',
@@ -74,8 +106,7 @@ class CriminalsTable
 
                 TextColumn::make('middle_name')
                     ->label('Отчество')
-                    ->searchable()
-                    ->sortable(),
+                    ->searchable(),
 
                 TextColumn::make('nickname')
                     ->label('Кличка')
@@ -85,8 +116,7 @@ class CriminalsTable
                     ->label('Пол')
                     ->formatStateUsing(fn ($state) => $state instanceof Gender
                         ? $state->label()
-                        : (Gender::tryFrom((string) $state)?->label() ?? 'Неизвестно')
-                    )
+                        : (Gender::tryFrom((string) $state)?->label() ?? 'Неизвестно'))
                     ->badge()
                     ->color(fn ($state) => match (
                     $state instanceof Gender
@@ -109,17 +139,15 @@ class CriminalsTable
                     ->sortable(),
 
                 TextColumn::make('has_head_hair')
-                    ->label('Волосы на голове')
+                    ->label('Волосы')
                     ->formatStateUsing(fn ($state) => $state ? 'Есть' : 'Нет')
-                    ->badge()
-                    ->color(fn ($state) => $state ? 'success' : 'gray'),
+                    ->badge(),
 
                 TextColumn::make('hairColor.name')
                     ->label('Цвет волос')
-                    ->state(fn (Criminal $record): string => ! $record->has_head_hair
+                    ->state(fn (Criminal $record) => ! $record->has_head_hair
                         ? '-'
-                        : ($record->hairColor?->name ?? 'Неизвестно')
-                    ),
+                        : ($record->hairColor?->name ?? 'Неизвестно')),
 
                 TextColumn::make('eyeColor.name')
                     ->label('Цвет глаз'),
@@ -142,6 +170,11 @@ class CriminalsTable
                     ->label('Город смерти')
                     ->searchable(),
 
+                ToggleColumn::make('is_archived')
+                    ->label('Архив')
+                    ->disabled(fn (Criminal $record): bool => $record->trashed())
+                    ->visible(fn ($livewire) => $livewire->activeTab !== 'deleted'),
+
                 TextColumn::make('created_at')
                     ->label('Создан')
                     ->dateTime('d.m.Y H:i')
@@ -151,12 +184,6 @@ class CriminalsTable
                     ->label('Обновлён')
                     ->dateTime('d.m.Y H:i')
                     ->toUserTimezone(),
-
-                ToggleColumn::make('is_archived')
-                    ->label('Архив')
-                    ->disabled(fn (Criminal $record): bool => $record->trashed())
-                    ->visible(fn ($livewire) => $livewire->activeTab !== 'deleted'),
-
                 TextColumn::make('deleted_at')
                     ->label('Удалён')
                     ->dateTime('d.m.Y H:i')
@@ -164,89 +191,268 @@ class CriminalsTable
                     ->visible(fn ($livewire) => $livewire->activeTab === 'deleted'),
             ])
             ->filters([
-                Filter::make('birth_location')
-                    ->label('Место рождения')
+                SelectFilter::make('offense_category')
+                    ->label('Категория преступления')
+                    ->placeholder('Выберите категории')
+                    ->options(function ($livewire): array {
+                        $categoryIds = CriminalOffense::query()
+                            ->whereIn(
+                                'criminal_id',
+                                static::criminalsQueryForTab($livewire)->select('id'),
+                            )
+                            ->whereNotNull('offense_category_id')
+                            ->select('offense_category_id')
+                            ->distinct();
+
+                        return OffenseCategory::query()
+                            ->whereIn('id', $categoryIds)
+                            ->orderBy('name')
+                            ->pluck('name', 'id')
+                            ->all();
+                    })
+                    ->multiple()
+                    ->searchable()
+                    ->preload()
+                    ->query(
+                        fn (Builder $query, array $data): Builder => $query->when(
+                            filled($data['values'] ?? null),
+                            fn (Builder $q): Builder => $q->whereHas(
+                                'offenses',
+                                fn (Builder $offense): Builder => $offense->whereIn(
+                                    'offense_category_id',
+                                    $data['values'],
+                                ),
+                            ),
+                        ),
+                    ),
+
+                SelectFilter::make('citizenship')
+                    ->label('Гражданство')
+                    ->placeholder('Выберите страны')
+                    ->options(fn ($livewire) => Country::query()
+                        ->whereIn(
+                            'id',
+                            Citizenship::query()
+                                ->whereIn(
+                                    'criminal_id',
+                                    static::criminalsQueryForTab($livewire)->select('id'),
+                                )
+                                ->select('country_id'),
+                        )
+                        ->orderBy('name')
+                        ->pluck('name', 'id')
+                        ->all())
+                    ->multiple()
+                    ->searchable()
+                    ->preload()
+                    ->query(fn (Builder $query, array $data) => $query->when(
+                        filled($data['values'] ?? null),
+                        fn (Builder $q) => $q->whereHas(
+                            'citizenships',
+                            fn (Builder $c) => $c->whereIn(
+                                'country_id',
+                                $data['values'],
+                            ),
+                        ),
+                    )),
+
+                Filter::make('presence_location')
+                    ->label('Место присутствия')
                     ->schema([
-                        Grid::make(2)
-                            ->schema([
-                                Select::make('birth_country_id')
-                                    ->label('Страна рождения')
-                                    ->options(fn () => Country::query()
-                                        ->whereHas(
-                                            'birthCriminals',
-                                            fn (Builder $q) => $q->withTrashed()
+                        Grid::make(2)->schema([
+                            Select::make('presence_country_id')
+                                ->label('Страна присутствия')
+                                ->placeholder('Сначала выберите страну')
+                                ->options(fn ($livewire) => Country::query()
+                                    ->whereIn(
+                                        'id',
+                                        City::query()
+                                            ->whereIn(
+                                                'id',
+                                                CriminalSighting::query()
+                                                    ->whereIn(
+                                                        'criminal_id',
+                                                        static::criminalsQueryForTab($livewire)->select('id'),
+                                                    )
+                                                    ->select('city_id'),
+                                            )
+                                            ->select('country_id'),
+                                    )
+                                    ->orderBy('name')
+                                    ->pluck('name', 'id')
+                                    ->all())
+                                ->searchable()
+                                ->live()
+                                ->afterStateUpdated(
+                                    fn (Set $set) => $set('presence_city_id', null),
+                                ),
+
+                            Select::make('presence_city_id')
+                                ->label('Город присутствия')
+                                ->placeholder('Выберите город')
+                                ->options(fn (Get $get, $livewire) => $get('presence_country_id')
+                                    ? City::query()
+                                        ->where('country_id', $get('presence_country_id'))
+                                        ->whereIn(
+                                            'id',
+                                            CriminalSighting::query()
+                                                ->whereIn(
+                                                    'criminal_id',
+                                                    static::criminalsQueryForTab($livewire)->select('id'),
+                                                )
+                                                ->select('city_id'),
                                         )
                                         ->orderBy('name')
                                         ->pluck('name', 'id')
                                         ->all()
-                                    )
-                                    ->searchable()
-                                    ->live()
-                                    ->afterStateUpdated(
-                                        fn (Set $set) => $set('birth_city_id', null)
-                                    ),
-
-                                Select::make('birth_city_id')
-                                    ->label('Город рождения')
-                                    ->options(fn (Get $get) => $get('birth_country_id')
-                                        ? City::query()
-                                            ->where('country_id', $get('birth_country_id'))
-                                            ->whereHas(
-                                                'birthCriminals',
-                                                fn (Builder $q) => $q->withTrashed()
-                                            )
-                                            ->orderBy('name')
-                                            ->pluck('name', 'id')
-                                            ->all()
-                                        : []
-                                    )
-                                    ->searchable()
-                                    ->disabled(fn (Get $get) => ! $get('birth_country_id')),
-                            ]),
+                                    : [])
+                                ->searchable()
+                                ->disabled(
+                                    fn (Get $get) => ! $get('presence_country_id'),
+                                ),
+                        ]),
                     ])
-                    ->columnSpanFull()
                     ->indicateUsing(function (array $data): array {
                         $indicators = [];
 
-                        $countryId = $data['birth_country_id'] ?? null;
+                        if ($countryId = $data['presence_country_id'] ?? null) {
+                            $country = Country::find($countryId);
 
-                        // Нет страны - нет и индикатора города.
-                        if (! $countryId) {
-                            return $indicators;
+                            if ($country) {
+                                $indicators[] = Indicator::make(
+                                    'Страна присутствия: ' . $country->name,
+                                )->removeField('presence_country_id');
+                            }
                         }
 
-                        if ($country = Country::find($countryId)) {
-                            $indicators[] = Indicator::make('Страна: ' . $country->name)
-                                ->removeField('birth_country_id');
-                        }
+                        if ($cityId = $data['presence_city_id'] ?? null) {
+                            $city = City::find($cityId);
 
-                        if ($cityId = ($data['birth_city_id'] ?? null)) {
-                            if ($city = City::find($cityId)) {
-                                $indicators[] = Indicator::make('Город: ' . $city->name)
-                                    ->removeField('birth_city_id');
+                            if ($city) {
+                                $indicators[] = Indicator::make(
+                                    'Город присутствия: ' . $city->name,
+                                )->removeField('presence_city_id');
                             }
                         }
 
                         return $indicators;
                     })
                     ->query(function (Builder $query, array $data): Builder {
-                        $countryId = $data['birth_country_id'] ?? null;
-                        $cityId = $data['birth_city_id'] ?? null;
+                        $countryId = $data['presence_country_id'] ?? null;
+                        $cityId = $data['presence_city_id'] ?? null;
 
-                        // Без страны город игнорируем.
-                        if (! $countryId) {
+                        if (blank($countryId) && blank($cityId)) {
                             return $query;
                         }
 
-                        return $query
-                            ->whereHas(
-                                'birthCity',
-                                fn (Builder $cityQuery) => $cityQuery->where('country_id', $countryId)
-                            )
-                            ->when(
-                                $cityId,
-                                fn (Builder $q) => $q->where('birth_city_id', $cityId)
-                            );
+                        return $query->whereHas(
+                            'sightings',
+                            function (Builder $sighting) use ($countryId, $cityId) {
+                                $sighting
+                                    ->when(
+                                        $countryId,
+                                        fn (Builder $q) => $q->whereIn(
+                                            'city_id',
+                                            City::query()
+                                                ->where('country_id', $countryId)
+                                                ->select('id'),
+                                        ),
+                                    )
+                                    ->when(
+                                        $cityId,
+                                        fn (Builder $q) => $q->where('city_id', $cityId),
+                                    );
+                            },
+                        );
+                    }),
+
+                Filter::make('languages')
+                    ->label('Языки и уровень владения')
+                    ->schema([
+                        Grid::make(2)->schema([
+                            Select::make('language_ids')
+                                ->label('Языки')
+                                ->placeholder('Выберите языки')
+                                ->options(fn ($livewire) => Language::query()
+                                    ->whereIn(
+                                        'id',
+                                        SpokenLanguage::query()
+                                            ->whereIn(
+                                                'criminal_id',
+                                                static::criminalsQueryForTab($livewire)->select('id'),
+                                            )
+                                            ->select('language_id'),
+                                    )
+                                    ->orderBy('name')
+                                    ->pluck('name', 'id')
+                                    ->all())
+                                ->multiple()
+                                ->searchable(),
+
+                            Select::make('levels')
+                                ->label('Уровень владения')
+                                ->placeholder('Выберите уровень')
+                                ->options(LanguageLevel::options())
+                                ->multiple(),
+                        ]),
+                    ])
+                    ->indicateUsing(function (array $data): array {
+                        $indicators = [];
+
+                        $languageIds = $data['language_ids'] ?? [];
+                        $levels = $data['levels'] ?? [];
+
+                        if (filled($languageIds)) {
+                            $languages = Language::query()
+                                ->whereIn('id', $languageIds)
+                                ->pluck('name')
+                                ->implode(', ');
+
+                            $indicators[] = Indicator::make(
+                                'Языки: ' . $languages,
+                            )->removeField('language_ids');
+                        }
+
+                        if (filled($levels)) {
+                            $options = LanguageLevel::options();
+
+                            $levelLabels = collect($levels)
+                                ->map(fn ($level) => $options[$level] ?? $level)
+                                ->implode(', ');
+
+                            $indicators[] = Indicator::make(
+                                'Уровень владения: ' . $levelLabels,
+                            )->removeField('levels');
+                        }
+
+                        return $indicators;
+                    })
+                    ->query(function (Builder $query, array $data): Builder {
+                        $languageIds = $data['language_ids'] ?? [];
+                        $levels = $data['levels'] ?? [];
+
+                        if (blank($languageIds) && blank($levels)) {
+                            return $query;
+                        }
+
+                        return $query->whereHas(
+                            'spokenLanguages',
+                            fn (Builder $spoken) => $spoken
+                                ->when(
+                                    filled($languageIds),
+                                    fn (Builder $q) => $q->whereIn(
+                                        'language_id',
+                                        $languageIds,
+                                    ),
+                                )
+                                ->when(
+                                    filled($levels),
+                                    fn (Builder $q) => $q->whereIn(
+                                        'level',
+                                        $levels,
+                                    ),
+                                ),
+                        );
                     }),
 
                 static::rangeFilter(
@@ -254,8 +460,8 @@ class CriminalsTable
                     label: 'Рост',
                     column: 'height_cm',
                     unit: 'см',
-                    min: $minHeight,
-                    max: $maxHeight,
+                    min: fn ($livewire) => static::getBounds($livewire)->min_height,
+                    max: fn ($livewire) => static::getBounds($livewire)->max_height,
                     step: 1,
                 ),
 
@@ -264,57 +470,137 @@ class CriminalsTable
                     label: 'Вес',
                     column: 'weight_kg',
                     unit: 'кг',
-                    min: $minWeight,
-                    max: $maxWeight,
+                    min: fn ($livewire) => static::getBounds($livewire)->min_weight,
+                    max: fn ($livewire) => static::getBounds($livewire)->max_weight,
                     step: 0.1,
                 ),
 
                 Filter::make('birth_date')
                     ->label('Дата рождения')
-                    ->columnSpanFull()
                     ->schema([
-                        Grid::make(2)
-                            ->schema([
-                                DatePicker::make('from')
-                                    ->label('Дата рождения С')
-                                    ->minDate($minBirthDate)
-                                    ->maxDate($maxBirthDate),
+                        Grid::make(2)->schema([
+                            DatePicker::make('from')
+                                ->label('Дата рождения С')
+                                ->minDate(fn ($livewire) => static::getBounds($livewire)->min_birth_date)
+                                ->maxDate(fn ($livewire) => static::getBounds($livewire)->max_birth_date),
 
-                                DatePicker::make('to')
-                                    ->label('Дата рождения По')
-                                    ->minDate($minBirthDate)
-                                    ->maxDate($maxBirthDate),
-                            ]),
+                            DatePicker::make('to')
+                                ->label('Дата рождения По')
+                                ->minDate(fn ($livewire) => static::getBounds($livewire)->min_birth_date)
+                                ->maxDate(fn ($livewire) => static::getBounds($livewire)->max_birth_date),
+                        ]),
                     ])
                     ->indicateUsing(function (array $data): array {
                         $indicators = [];
 
                         if ($data['from'] ?? null) {
                             $indicators[] = Indicator::make(
-                                'Дата рождения с: ' . Carbon::parse($data['from'])->format('d.m.Y')
+                                'Дата рождения с: '
+                                . Carbon::parse($data['from'])->format('d.m.Y'),
                             )->removeField('from');
                         }
 
                         if ($data['to'] ?? null) {
                             $indicators[] = Indicator::make(
-                                'Дата рождения по: ' . Carbon::parse($data['to'])->format('d.m.Y')
+                                'Дата рождения по: '
+                                . Carbon::parse($data['to'])->format('d.m.Y'),
                             )->removeField('to');
                         }
 
                         return $indicators;
                     })
                     ->query(fn (Builder $query, array $data): Builder => $query
-                        // birth_date имеет тип DATE, whereDate() не нужен
-                        // и мешает использованию индекса.
                         ->when(
                             $data['from'] ?? null,
-                            fn (Builder $q, $date) => $q->where('birth_date', '>=', $date)
+                            fn (Builder $q, $date) => $q->where('birth_date', '>=', $date),
                         )
                         ->when(
                             $data['to'] ?? null,
-                            fn (Builder $q, $date) => $q->where('birth_date', '<=', $date)
+                            fn (Builder $q, $date) => $q->where('birth_date', '<=', $date),
+                        )),
+
+                Filter::make('birth_location')
+                    ->label('Место рождения')
+                    ->schema([
+                        Grid::make(2)->schema([
+                            Select::make('birth_country_id')
+                                ->label('Страна рождения')
+                                ->placeholder('Сначала выберите страну')
+                                ->options(fn ($livewire) => Country::query()
+                                    ->whereHas('birthCriminals', function (Builder $criminal) use ($livewire) {
+                                        $criminal->whereIn(
+                                            'criminals.id',
+                                            static::criminalsQueryForTab($livewire)->select('id'),
+                                        );
+                                    })
+                                    ->orderBy('name')
+                                    ->pluck('name', 'id')
+                                    ->all())
+                                ->searchable()
+                                ->live()
+                                ->afterStateUpdated(
+                                    fn (Set $set) => $set('birth_city_id', null),
+                                ),
+
+                            Select::make('birth_city_id')
+                                ->label('Город рождения')
+                                ->placeholder('Выберите город')
+                                ->options(fn (Get $get, $livewire) => $get('birth_country_id')
+                                    ? City::query()
+                                        ->where('country_id', $get('birth_country_id'))
+                                        ->whereHas('birthCriminals', function (Builder $criminal) use ($livewire) {
+                                            $criminal->whereIn(
+                                                'criminals.id',
+                                                static::criminalsQueryForTab($livewire)->select('id'),
+                                            );
+                                        })
+                                        ->orderBy('name')
+                                        ->pluck('name', 'id')
+                                        ->all()
+                                    : [])
+                                ->searchable()
+                                ->disabled(
+                                    fn (Get $get) => ! $get('birth_country_id'),
+                                ),
+                        ]),
+                    ])
+                    ->indicateUsing(function (array $data): array {
+                        $indicators = [];
+
+                        if ($countryId = $data['birth_country_id'] ?? null) {
+                            $country = Country::find($countryId);
+
+                            if ($country) {
+                                $indicators[] = Indicator::make(
+                                    'Страна рождения: ' . $country->name,
+                                )->removeField('birth_country_id');
+                            }
+                        }
+
+                        if ($cityId = $data['birth_city_id'] ?? null) {
+                            $city = City::find($cityId);
+
+                            if ($city) {
+                                $indicators[] = Indicator::make(
+                                    'Город рождения: ' . $city->name,
+                                )->removeField('birth_city_id');
+                            }
+                        }
+
+                        return $indicators;
+                    })
+                    ->query(fn (Builder $query, array $data) => $query
+                        ->when(
+                            $data['birth_country_id'] ?? null,
+                            fn (Builder $q, $countryId) => $q->whereHas(
+                                'birthCity',
+                                fn (Builder $city) => $city->where('country_id', $countryId),
+                            ),
                         )
-                    ),
+                        ->when(
+                            $data['birth_city_id'] ?? null,
+                            fn (Builder $q, $cityId) => $q->where('birth_city_id', $cityId),
+                        )),
 
                 TernaryFilter::make('has_head_hair')
                     ->label('Волосы на голове')
@@ -328,58 +614,85 @@ class CriminalsTable
 
                 SelectFilter::make('hair_color_id')
                     ->label('Цвет волос')
-                    ->options(fn () => HairColor::query()
+                    ->options(fn ($livewire) => HairColor::query()
+                        ->whereIn(
+                            'id',
+                            static::criminalsQueryForTab($livewire)->select('hair_color_id'),
+                        )
                         ->orderBy('name')
                         ->pluck('name', 'id')
-                        ->all()
-                    )
-                    ->multiple(),
+                        ->all())
+                    ->multiple()
+                    ->searchable()
+                    ->preload(),
 
                 SelectFilter::make('eye_color_id')
                     ->label('Цвет глаз')
-                    ->options(fn () => EyeColor::query()
+                    ->options(fn ($livewire) => EyeColor::query()
+                        ->whereIn(
+                            'id',
+                            static::criminalsQueryForTab($livewire)->select('eye_color_id'),
+                        )
                         ->orderBy('name')
                         ->pluck('name', 'id')
-                        ->all()
-                    )
-                    ->multiple(),
+                        ->all())
+                    ->multiple()
+                    ->searchable()
+                    ->preload(),
             ], FiltersLayout::Modal)
+            ->filtersFormWidth('5xl')
             ->filtersFormColumns(2)
+            ->filtersTriggerAction(
+                fn (Action $action) => $action
+                    ->button()
+                    ->label('Фильтры')
+                    ->icon('heroicon-o-funnel'),
+            )
             ->recordActions([
                 EditAction::make(),
                 ViewAction::make(),
+
                 DeleteAction::make()
-                    ->modalHeading(fn (Criminal $record) => "Удалить запись: {$record->full_name}?")
-                    ->modalDescription('Запись будет перемещена во вкладку «Удалённые». Её можно будет восстановить.')
+                    ->modalHeading(
+                        fn (Criminal $record) => "Удалить запись: {$record->full_name}?",
+                    )
+                    ->modalDescription(
+                        'Запись будет перемещена во вкладку «Удалённые». '
+                        . 'Её можно будет восстановить.',
+                    )
                     ->modalSubmitActionLabel('Удалить')
                     ->successNotificationTitle('Запись удалена'),
 
                 RestoreAction::make()
-                    ->modalHeading(fn (Criminal $record) => "Восстановить запись: {$record->full_name}?")
+                    ->modalHeading(
+                        fn (Criminal $record) => "Восстановить запись: {$record->full_name}?",
+                    )
                     ->successNotificationTitle('Запись восстановлена'),
 
                 ForceDeleteAction::make()
-                    ->modalHeading(fn (Criminal $record) => "Удалить навсегда: {$record->full_name}?")
-                    ->modalDescription('Запись и связанные данные (гражданства, языки, наблюдения) будут удалены безвозвратно.')
+                    ->modalHeading(
+                        fn (Criminal $record) => "Удалить навсегда: {$record->full_name}?",
+                    )
+                    ->modalDescription(
+                        'Запись и связанные данные (гражданства, языки, наблюдения) '
+                        . 'будут удалены безвозвратно.',
+                    )
                     ->modalSubmitActionLabel('Удалить навсегда')
                     ->successNotificationTitle('Запись удалена навсегда'),
-            ])
-            ->toolbarActions([
-                //
             ]);
     }
 
     /**
      * Фильтр-диапазон из двух полей «От» и «До».
-     * Минимум и максимум из данных показываются как подсказки.
+     * Минимум и максимум рассчитываются для текущей вкладки.
      */
     protected static function rangeFilter(
         string $name,
         string $label,
         string $column,
         string $unit,
-        int|float|string|null $min,
-        int|float|string|null $max,
+        callable $min,
+        callable $max,
         int|float $step = 1,
     ): Filter {
         $decimals = str_contains((string) $step, '.')
@@ -396,34 +709,13 @@ class CriminalsTable
             }
 
             return rtrim(
-                rtrim(number_format((float) $value, $decimals, '.', ''), '0'),
-                '.'
+                rtrim(
+                    number_format((float) $value, $decimals, '.', ''),
+                    '0',
+                ),
+                '.',
             );
         };
-
-        $extraAttributes = [];
-
-        if ($min !== null && $max !== null) {
-            $minJs = (float) $min;
-            $maxJs = (float) $max;
-
-            $extraAttributes = [
-                'onblur' => "if (this.value === '') return; "
-                    . "const v = parseFloat(this.value); if (isNaN(v)) return; "
-                    . "const c = Math.min(Math.max(v, {$minJs}), {$maxJs}); "
-                    . "if (c !== v) { this.value = c; this.dispatchEvent(new Event('input', { bubbles: true })); }",
-            ];
-        }
-
-        $baseRules = ['numeric'];
-
-        if ($min !== null) {
-            $baseRules[] = 'gte:' . $min;
-        }
-
-        if ($max !== null) {
-            $baseRules[] = 'lte:' . $max;
-        }
 
         return Filter::make($name)
             ->label($label)
@@ -433,22 +725,24 @@ class CriminalsTable
                     TextInput::make('from')
                         ->label("{$label} от ({$unit})")
                         ->numeric()
-                        ->minValue($min)
-                        ->maxValue($max)
                         ->step($step)
-                        ->placeholder($format($min))
-                        ->extraInputAttributes($extraAttributes)
-                        ->rules($baseRules),
+                        ->placeholder(fn ($livewire) => $format($min($livewire)))
+                        ->rules(fn ($livewire) => array_filter([
+                            'numeric',
+                            $min($livewire) !== null ? 'gte:' . $min($livewire) : null,
+                            $max($livewire) !== null ? 'lte:' . $max($livewire) : null,
+                        ])),
 
                     TextInput::make('to')
                         ->label("{$label} до ({$unit})")
                         ->numeric()
-                        ->minValue($min)
-                        ->maxValue($max)
                         ->step($step)
-                        ->placeholder($format($max))
-                        ->extraInputAttributes($extraAttributes)
-                        ->rules($baseRules),
+                        ->placeholder(fn ($livewire) => $format($max($livewire)))
+                        ->rules(fn ($livewire) => array_filter([
+                            'numeric',
+                            $min($livewire) !== null ? 'gte:' . $min($livewire) : null,
+                            $max($livewire) !== null ? 'lte:' . $max($livewire) : null,
+                        ])),
                 ]),
             ])
             ->indicateUsing(function (array $data) use ($label, $unit): array {
@@ -459,7 +753,7 @@ class CriminalsTable
                         $prefix = $key === 'from' ? 'от' : 'до';
 
                         $indicators[] = Indicator::make(
-                            "{$label} {$prefix}: {$data[$key]} {$unit}"
+                            "{$label} {$prefix}: {$data[$key]} {$unit}",
                         )->removeField($key);
                     }
                 }
@@ -468,18 +762,24 @@ class CriminalsTable
             })
             ->query(function (Builder $query, array $data) use ($column): Builder {
                 $from = $data['from'] ?? null;
-                $to   = $data['to'] ?? null;
+                $to = $data['to'] ?? null;
 
                 $hasFrom = $from !== null && $from !== '';
-                $hasTo   = $to !== null && $to !== '';
+                $hasTo = $to !== null && $to !== '';
 
                 if ($hasFrom && $hasTo && (float) $from > (float) $to) {
                     return $query->whereRaw('1 = 0');
                 }
 
                 return $query
-                    ->when($hasFrom, fn (Builder $q) => $q->where($column, '>=', $from))
-                    ->when($hasTo, fn (Builder $q) => $q->where($column, '<=', $to));
+                    ->when(
+                        $hasFrom,
+                        fn (Builder $q) => $q->where($column, '>=', $from),
+                    )
+                    ->when(
+                        $hasTo,
+                        fn (Builder $q) => $q->where($column, '<=', $to),
+                    );
             });
     }
 }
