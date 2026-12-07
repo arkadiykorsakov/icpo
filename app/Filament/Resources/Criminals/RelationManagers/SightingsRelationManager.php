@@ -3,6 +3,7 @@
 namespace App\Filament\Resources\Criminals\RelationManagers;
 
 use App\Models\City;
+use App\Models\Country;
 use Filament\Actions\CreateAction;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\EditAction;
@@ -11,9 +12,12 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TimePicker;
 use Filament\Resources\RelationManagers\RelationManager;
+use Filament\Schemas\Components\Utilities\Get;
+use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Model;
 
 class SightingsRelationManager extends RelationManager
 {
@@ -34,19 +38,46 @@ class SightingsRelationManager extends RelationManager
     {
         return $schema
             ->components([
-                Select::make('city_id')
-                    ->label('Город')
-                    ->relationship(
-                        name: 'city',
-                        titleAttribute: 'name',
-                    )
-                    ->getOptionLabelFromRecordUsing(
-                        fn (City $record) => $record->full_name
+                // Страна в БД не хранится: она нужна только для выбора города.
+                Select::make('country_id')
+                    ->label('Страна')
+                    ->placeholder('Выберите страну')
+                    ->options(fn () => Country::query()
+                        ->orderBy('name')
+                        ->pluck('name', 'id')
+                        ->all()
                     )
                     ->searchable()
-                    ->preload()
+                    ->native(false)
                     ->required()
+                    ->live()
+                    ->dehydrated(false)
+                    ->afterStateHydrated(
+                        fn (Select $component, ?Model $record) => $component->state(
+                            $record?->city?->country_id
+                        )
+                    )
+                    ->afterStateUpdated(fn (Set $set) => $set('city_id', null))
                     ->disabled(fn (string $operation) => $operation === 'edit'),
+
+                Select::make('city_id')
+                    ->label('Город')
+                    ->placeholder(fn (Get $get): string => blank($get('country_id'))
+                        ? 'Сначала выберите страну'
+                        : 'Выберите город')
+                    ->options(fn (Get $get): array => blank($get('country_id'))
+                        ? []
+                        : City::query()
+                            ->where('country_id', $get('country_id'))
+                            ->orderBy('name')
+                            ->pluck('name', 'id')
+                            ->all()
+                    )
+                    ->searchable()
+                    ->native(false)
+                    ->required()
+                    ->disabled(fn (Get $get, string $operation): bool => $operation === 'edit'
+                        || blank($get('country_id'))),
 
                 DatePicker::make('effective_date')
                     ->label('Дата')

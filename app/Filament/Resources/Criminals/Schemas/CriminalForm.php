@@ -4,6 +4,7 @@ namespace App\Filament\Resources\Criminals\Schemas;
 
 use App\Enums\Gender;
 use App\Models\City;
+use App\Models\Country;
 use App\Models\EyeColor;
 use App\Models\HairColor;
 use Filament\Forms\Components\DatePicker;
@@ -14,6 +15,7 @@ use Filament\Forms\Components\Toggle;
 use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Schema;
+use Illuminate\Database\Eloquent\Model;
 
 class CriminalForm
 {
@@ -90,8 +92,6 @@ class CriminalForm
                     ->live()
                     ->afterStateUpdated(function (Set $set, Get $get, $state) {
                         if (blank($state)) {
-                            $set('birth_city_id', null);
-
                             return;
                         }
 
@@ -100,25 +100,40 @@ class CriminalForm
 
                         if (filled($death) && $death < $state) {
                             $set('death_date', null);
+                            $set('death_country_id', null);
                             $set('death_city_id', null);
                         }
                     }),
 
-                // Скрытое поле не отправляется формой; при пустой дате рождения
-                // город обнуляет событие saving в модели Criminal.
+                // Страна рождения в БД не хранится: она нужна только для выбора города.
+                Select::make('birth_country_id')
+                    ->columnSpanFull()
+                    ->label('Страна рождения')
+                    ->placeholder('Выберите страну')
+                    ->options(fn () => static::countryOptions())
+                    ->searchable()
+                    ->native(false)
+                    ->required()
+                    ->live()
+                    ->dehydrated(false)
+                    ->afterStateHydrated(
+                        fn (Select $component, ?Model $record) => $component->state(
+                            $record?->birthCity?->country_id
+                        )
+                    )
+                    ->afterStateUpdated(fn (Set $set) => $set('birth_city_id', null)),
+
                 Select::make('birth_city_id')
                     ->columnSpanFull()
                     ->label('Город рождения')
-                    ->relationship(
-                        name: 'birthCity',
-                        titleAttribute: 'name',
-                    )
-                    ->getOptionLabelFromRecordUsing(
-                        fn (City $record) => $record->full_name
-                    )
+                    ->placeholder(fn (Get $get): string => blank($get('birth_country_id'))
+                        ? 'Сначала выберите страну'
+                        : 'Выберите город')
+                    ->options(fn (Get $get): array => static::cityOptions($get('birth_country_id')))
                     ->searchable()
-                    ->preload()
-                    ->visible(fn (Get $get): bool => filled($get('birth_date'))),
+                    ->native(false)
+                    ->required()
+                    ->disabled(fn (Get $get): bool => blank($get('birth_country_id'))),
 
                 DatePicker::make('death_date')
                     ->columnSpanFull()
@@ -128,22 +143,41 @@ class CriminalForm
                     ->live()
                     ->afterStateUpdated(function (Set $set, $state) {
                         if (blank($state)) {
+                            $set('death_country_id', null);
                             $set('death_city_id', null);
                         }
                     }),
 
+                // Страна смерти в БД не хранится: она нужна только для выбора города.
+                Select::make('death_country_id')
+                    ->columnSpanFull()
+                    ->label('Страна смерти')
+                    ->placeholder('Выберите страну')
+                    ->options(fn () => static::countryOptions())
+                    ->searchable()
+                    ->native(false)
+                    ->live()
+                    ->dehydrated(false)
+                    ->afterStateHydrated(
+                        fn (Select $component, ?Model $record) => $component->state(
+                            $record?->deathCity?->country_id
+                        )
+                    )
+                    ->afterStateUpdated(fn (Set $set) => $set('death_city_id', null))
+                    ->visible(fn (Get $get): bool => filled($get('death_date'))),
+
+                // Скрытое поле не отправляется формой; при пустой дате смерти
+                // город обнуляет событие saving в модели Criminal.
                 Select::make('death_city_id')
                     ->columnSpanFull()
                     ->label('Город смерти')
-                    ->relationship(
-                        name: 'deathCity',
-                        titleAttribute: 'name',
-                    )
-                    ->getOptionLabelFromRecordUsing(
-                        fn (City $record) => $record->full_name
-                    )
+                    ->placeholder(fn (Get $get): string => blank($get('death_country_id'))
+                        ? 'Сначала выберите страну'
+                        : 'Выберите город')
+                    ->options(fn (Get $get): array => static::cityOptions($get('death_country_id')))
                     ->searchable()
-                    ->preload()
+                    ->native(false)
+                    ->disabled(fn (Get $get): bool => blank($get('death_country_id')))
                     ->visible(fn (Get $get): bool => filled($get('death_date'))),
 
                 Textarea::make('notes')
@@ -174,5 +208,34 @@ class CriminalForm
                     ->searchable()
                     ->visible(fn (Get $get): bool => (bool) $get('has_head_hair')),
             ]);
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    protected static function countryOptions(): array
+    {
+        return Country::query()
+            ->orderBy('name')
+            ->pluck('name', 'id')
+            ->all();
+    }
+
+    /**
+     * Города выбранной страны. Пока страна не выбрана — список пуст.
+     *
+     * @return array<int, string>
+     */
+    protected static function cityOptions(mixed $countryId): array
+    {
+        if (blank($countryId)) {
+            return [];
+        }
+
+        return City::query()
+            ->where('country_id', $countryId)
+            ->orderBy('name')
+            ->pluck('name', 'id')
+            ->all();
     }
 }

@@ -57,10 +57,6 @@ class Criminal extends Model
                 $criminal->hair_color_id = null;
             }
 
-            if (! $criminal->birth_date) {
-                $criminal->birth_city_id = null;
-            }
-
             if (! $criminal->death_date) {
                 $criminal->death_city_id = null;
             }
